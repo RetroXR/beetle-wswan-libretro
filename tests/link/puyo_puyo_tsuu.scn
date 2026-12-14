@@ -1,0 +1,36 @@
+# Two WonderSwans play Puyo Puyo Tsuu (Japan) against each other over the
+# Communication Cable. Each picks つうしん then ふたりでぷよぷよ; console 0
+# chooses the rules while console 1 waits, both choose a level, and then each
+# drops its own pieces. Each field shows its own pit at RAM 0x700 and the
+# other console's, as received over the cable, at 0x780. In the game the
+# cable is pulled and plugged back, then console 1 is reset.
+#
+# The core seeds its RTC from the host clock at load, so the state of two
+# fresh starts can differ; their pictures and audio may not.
+#
+#   make -C samples/link/harness proof PROOF=/abs/tests/link/puyo_puyo_tsuu.scn \
+#      BIND='wswan=/abs/mednafen_wswan_libretro.so puyo=/abs/puyo_puyo_tsuu.ws'
+compare-fresh VA
+console 0 core=wswan rom=puyo
+console 1 core=wswan rom=puyo
+input 0 0 puyo_puyo_tsuu_c0.inp
+input 1 0 puyo_puyo_tsuu_c1.inp
+0 cable 0:0 1:0
+# Before the game neither console has a piece of the other's in its RAM.
+1000 expect 0 system 1986 0
+1000 expect 1 system 1952 0
+1000 checkpoint start
+1220 save mid
+1220 checkpoint in_flight
+# Console 0's pieces, at 0x720 and 0x732 in its own pit, in console 1's copy
+# of it; console 1's pair, at 0x742 and 0x748 in its own, in console 0's.
+1490 expect 0 system 1952 0
+1490 expect 0 system 1986 49
+1490 expect 0 system 1992 50
+1490 expect 1 system 1952 182
+1490 expect 1 system 1970 179
+1490 checkpoint game
+1550 uncable 0:0
+1610 cable 0:0 1:0
+1700 reset 1
+1820 end
