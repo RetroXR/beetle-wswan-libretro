@@ -18,7 +18,6 @@
 #include "mednafen/wswan/v30mz.h"
 #include "mednafen/wswan/rtc.h"
 #include "mednafen/wswan/comm.h"
-#include "mednafen/wswan/link_interface.h"
 #include "mednafen/state_inline.h"
 #include "mednafen/wswan/eeprom.h"
 
@@ -1161,6 +1160,7 @@ void retro_init(void)
    {
       static struct retro_link_interface link;
       memset(&link, 0, sizeof(link));
+      link.interface_version = RETRO_LINK_INTERFACE_VERSION;
       if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
          Comm_SetLinkInterface(&link);
       else

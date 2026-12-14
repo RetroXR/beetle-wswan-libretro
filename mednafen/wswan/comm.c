@@ -44,7 +44,6 @@
 #include "wswan.h"
 #include "interrupt.h"
 #include "comm.h"
-#include "link_interface.h"
 #include <libretro.h>
 
 #include "../state_inline.h"
@@ -143,7 +142,7 @@ static void Pump(void)
    unsigned from;
    size_t len = sizeof(buf);
 
-   while (link_if->recv(link_handle, &tick, &from, buf, &len))
+   while (link_if->recv_msg(link_handle, &tick, &from, buf, &len))
    {
       if (len >= 1 && pending_count >= PENDING_MAX)
          Count(&link_drop, &link_drop_next, "DROPPED, queue full");
@@ -309,7 +308,7 @@ void Comm_Process(void)
       SendDone = link_now + ByteTicks();
       if (SendDone < link_safe)
          SendDone = link_safe;
-      link_if->send(link_handle, SendDone, RETRO_LINK_BROADCAST, &SendBuf, 1);
+      link_if->send_msg(link_handle, SendDone, RETRO_LINK_BROADCAST, &SendBuf, 1);
       Count(&link_tx, &link_tx_next, "sent");
    }
 
