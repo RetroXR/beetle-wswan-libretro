@@ -19,47 +19,45 @@
  *
  * Upstream's optional WonderFence child-process bridge is left out (it is
  * unix-only and non-deterministic). In its place the port joins the link bus a
- * frontend hosts through RETRO_ENVIRONMENT_GET_LINK_INTERFACE
- * (libretro/RetroArch#19454), which is how two WonderSwans in one process are
- * joined by a Communication Cable.
+ * frontend hosts through RETRO_ENVIRONMENT_GET_LINK_INTERFACE, version 1, which
+ * is how two WonderSwans are joined by a Communication Cable.
  *
  * WHAT CROSSES. The EXT port is a plain UART, 8N1 at 9600 or 38400 baud, and
  * both ends are the same hardware: no master, no shared clock, each unit shifts
  * its own bytes out at its own rate. So there is one message, a byte, stamped
- * with the tick its stop bit leaves the wire, and the far end latches it when
- * its own clock reaches that tick. A byte is 10 bit times: 3200 CPU cycles at
- * 9600 baud, 800 at 38400.
+ * with the tick its stop bit leaves the wire, and the far end latches it at
+ * that tick on its own clock. A byte is 10 bit times: 3200 CPU cycles at 9600
+ * baud, 800 at 38400.
  *
  * Nothing cabled behaves exactly as before: a transmitted byte completes
  * immediately and raises the serial-send interrupt, and nothing is received.
  *
- * TIME. The link clock is the CPU's 3.072 MHz counted as 256 cycles a scanline,
- * not read from v30mz_timestamp, which restarts every frame and overruns a line
- * by its last instruction. The port is serviced once a line, so a line is the
- * only clock this code has to agree with, and counting lines makes it the same
- * on every peer replaying the same inputs. */
+ * TIME. A tick is a CPU cycle, 3072000 Hz. The CPU is handed its cycles
+ * through Comm_Execute, which counts them, so the port's tick is the cycles
+ * handed out less what the CPU has still to run (v30mz_ICount, negative by the
+ * overshoot of its last instruction). While a port is attached, every
+ * retro_run is COMM_SPAN_LINES lines of 256 cycles, whatever LCDVtotal makes
+ * a video frame, and the CPU stops at each grant and at each byte's landing. */
 
 #include <string.h>
 
 #include "wswan.h"
 #include "interrupt.h"
+#include "v30mz.h"
 #include "comm.h"
 #include <libretro.h>
 
 #include "../state_inline.h"
 
-#define LINK_PROTOCOL   "ws-sio"
 #define LINK_CLOCK      3072000
-#define LINE_CYCLES     256
 #define BYTE_SLOW       3200  /* 10 bits at 9600 baud */
 #define BYTE_FAST       800   /* 10 bits at 38400 baud */
+#define LINK_SPAN       ((uint64)COMM_SPAN_LINES * 256)
 
-/* The horizon this port promises, and how far it asks to run between
- * rendezvous. Both are the shortest byte: anything this unit originates lands
- * at least a byte-time after its transmit starts, so the promise is free and
- * delays nothing at either rate. */
+/* The horizon this port promises: the shortest byte. Anything this unit
+ * originates lands at least a byte-time after its transmit starts, so the
+ * promise is free and delays nothing at either rate. */
 #define LINK_HORIZON    BYTE_FAST
-#define LINK_GRAIN      BYTE_FAST
 
 #define PENDING_MAX     32
 
@@ -76,9 +74,13 @@ static uint64 SendDone;
 
 static const struct retro_link_interface *link_if;
 static retro_link_port_t *link_handle;
-static uint64 link_now;
-static uint64 link_grant;
-static uint64 link_safe;
+
+static uint64 link_sched;     /* ticks handed to the CPU so far */
+static uint64 link_local;     /* the local tick last published */
+static uint64 link_safe;      /* the promise last published */
+static uint64 link_grant;     /* the latest grant, or RETRO_LINK_UNBOUNDED */
+static uint64 link_frame_end; /* this retro_run's frame-end tick */
+static bool link_in_run;
 static bool link_paired;
 
 /* Bytes that crossed since the cable was last seated, for the WARN lines that
@@ -88,14 +90,26 @@ static uint32 link_rx, link_tx, link_rx_next, link_tx_next;
 static uint32 link_ovr, link_ovr_next, link_drop, link_drop_next;
 
 /* Bytes from the far end, held until this unit's clock reaches the tick each
- * was stamped with. WHEN one arrives is a wall-clock accident; when its tick
- * comes round is not, and acting on the second is what makes a replay agree. */
-static struct
+ * lands at. */
+static uint64 pending_tick[PENDING_MAX];
+static uint8 pending_byte[PENDING_MAX];
+static uint32 pending_count;
+
+static const struct retro_link_port_info link_port =
 {
-   uint64 tick;
-   uint8 byte;
-} pending[PENDING_MAX];
-static unsigned pending_count;
+   0, RETRO_LINK_PROTOCOL_WS_SIO, "Communication Cable", LINK_CLOCK, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_ports[] = { &link_port, NULL };
+
+const struct retro_link_port_info *const *Comm_LinkPorts(void)
+{
+   return link_ports;
+}
+
+static uint64 CpuTick(void)
+{
+   return link_sched - (int64)v30mz_ICount;
+}
 
 static uint64 ByteTicks(void)
 {
@@ -135,66 +149,73 @@ static void Count(uint32 *n, uint32 *next, const char *what)
    }
 }
 
+/* Takes every message the latest grant made receivable. */
 static void Pump(void)
 {
    uint8 buf[4];
    uint64_t tick;
    unsigned from;
-   size_t len = sizeof(buf);
+   size_t len;
 
-   while (link_if->recv_msg(link_handle, &tick, &from, buf, &len))
+   for (;;)
    {
-      if (len >= 1 && pending_count >= PENDING_MAX)
+      len = sizeof(buf);
+      if (!link_if->recv_msg(link_handle, &tick, &from, buf, &len))
+      {
+         if (len == 0)
+            break;
+         /* Longer than any ws-sio message: not ours, discard it. */
+         link_if->recv_msg(link_handle, NULL, NULL, NULL, NULL);
+         continue;
+      }
+      if (len < 1)
+         continue;
+      if (pending_count >= PENDING_MAX)
+      {
          Count(&link_drop, &link_drop_next, "DROPPED, queue full");
-      if (len >= 1 && pending_count < PENDING_MAX)
+         continue;
+      }
       {
          unsigned i = pending_count++;
-         while (i > 0 && pending[i - 1].tick > tick)
+         while (i > 0 && pending_tick[i - 1] > tick)
          {
-            pending[i] = pending[i - 1];
+            pending_tick[i] = pending_tick[i - 1];
+            pending_byte[i] = pending_byte[i - 1];
             i--;
          }
-         pending[i].tick = tick;
-         pending[i].byte = buf[0];
+         pending_tick[i] = tick;
+         pending_byte[i] = buf[0];
       }
-      len = sizeof(buf);
    }
 }
 
-static void Rendezvous(void)
+/* One advance: publish local and the promise, ask for as far as both the
+ * promise and the frame end allow, then take what the grant made receivable. */
+static void Advance(uint64 local, uint64 safe, uint64 request, bool report)
 {
-   for (;;)
-   {
-      uint32_t wake = 0;
-      uint64 got;
-      uint64 safe = link_now + LINK_HORIZON;
+   uint32_t wake = 0;
 
-      if (safe < link_safe)
-         safe = link_safe;
-      link_safe = safe;
+   if (local < link_local)
+      local = link_local;
+   if (safe < local)
+      safe = local;
+   if (safe < link_safe)
+      safe = link_safe;
+   if (request > safe)
+      request = safe;
+   if (request > link_frame_end)
+      request = link_frame_end;
+   if (request < local)
+      request = local;
 
-      got = link_if->advance(link_handle, link_now, safe,
-            link_now + LINK_GRAIN, &wake);
+   link_grant = link_if->advance(link_handle, local, safe, request,
+         report ? &wake : NULL);
+   link_local = local;
+   link_safe = safe;
 
-      if (wake & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED))
-         RefreshPeers();
-      if (wake & RETRO_LINK_WAKE_MESSAGE)
-         Pump();
-
-      if (got == RETRO_LINK_UNBOUNDED)
-      {
-         /* Nothing bounds this unit. Look again a grain from now, so a cable
-          * seated later is noticed within a few lines. */
-         link_grant = link_now + LINK_GRAIN;
-         return;
-      }
-      if (got > link_now)
-      {
-         link_grant = got;
-         return;
-      }
-      /* A wake that granted no clock: ask again at once. */
-   }
+   if (wake & (RETRO_LINK_WAKE_TOPOLOGY | RETRO_LINK_WAKE_DETACHED))
+      RefreshPeers();
+   Pump();
 }
 
 /* The send line is a level: asserted while the port is on and its buffer is
@@ -223,9 +244,28 @@ static void Receive(uint8 byte)
    WSwan_InterruptAssert(WSINT_SERIAL_RECV, RecvLatched);
 }
 
+/* Latches the bytes whose landing tick the CPU has reached. */
+static void ApplyDue(uint64 now)
+{
+   while (pending_count > 0 && pending_tick[0] <= now)
+   {
+      uint8 byte = pending_byte[0];
+      pending_count--;
+      memmove(&pending_tick[0], &pending_tick[1], pending_count * sizeof(pending_tick[0]));
+      memmove(&pending_byte[0], &pending_byte[1], pending_count * sizeof(pending_byte[0]));
+      if (link_paired)
+         Receive(byte);
+   }
+}
+
 void Comm_SetLinkInterface(const struct retro_link_interface *link)
 {
    link_if = link;
+}
+
+bool Comm_Linked(void)
+{
+   return link_handle != NULL;
 }
 
 void Comm_LinkStart(void)
@@ -233,9 +273,10 @@ void Comm_LinkStart(void)
    if (!link_if || link_handle)
       return;
 
-   link_handle = link_if->attach(0, LINK_PROTOCOL, LINK_CLOCK);
-   link_grant = link_now;
-   link_safe = link_now;
+   link_handle = link_if->attach(0, RETRO_LINK_PROTOCOL_WS_SIO, LINK_CLOCK);
+   link_local = link_sched;
+   link_safe = link_sched;
+   link_grant = RETRO_LINK_UNBOUNDED;
    link_paired = false;
    pending_count = 0;
    if (link_handle)
@@ -251,6 +292,74 @@ void Comm_LinkStop(void)
    pending_count = 0;
 }
 
+/* The frame-start advance, before anything of this retro_run is emulated. */
+void Comm_FrameStart(void)
+{
+   uint64 base = link_sched;
+
+   if (!link_handle)
+      return;
+
+   link_frame_end = base + LINK_SPAN;
+   link_in_run = true;
+   Advance(base, base + LINK_HORIZON, base + LINK_HORIZON, true);
+   ApplyDue(CpuTick());
+}
+
+/* The frame-end publish, once the span has run: link_sched is the frame-end
+ * tick, whatever the CPU's last instruction ran past it. */
+void Comm_FrameEnd(void)
+{
+   if (!link_handle)
+      return;
+
+   Advance(link_frame_end, link_frame_end, link_frame_end, false);
+   link_in_run = false;
+}
+
+/* Runs the CPU for cycles more, stopping at every grant and at the landing of
+ * every byte from the far end. */
+void Comm_Execute(int cycles)
+{
+   uint64 end = link_sched + cycles;
+
+   if (!link_handle || !link_in_run)
+   {
+      v30mz_execute(cycles);
+      link_sched = end;
+      return;
+   }
+
+   while (link_sched < end)
+   {
+      uint64 cpu = CpuTick();
+      uint64 limit = end;
+
+      if (cpu < end)
+      {
+         /* At or past the grant: publish the grant as where this unit stands,
+          * as the instruction that crossed it counts as stopped there. */
+         while (link_grant != RETRO_LINK_UNBOUNDED && cpu >= link_grant)
+         {
+            uint64 before = link_grant;
+            Advance(before, before + LINK_HORIZON, before + LINK_HORIZON, false);
+            if (link_grant != RETRO_LINK_UNBOUNDED && link_grant <= before)
+               break;
+         }
+         ApplyDue(cpu);
+         if (link_grant != RETRO_LINK_UNBOUNDED && link_grant < limit && link_grant > cpu)
+            limit = link_grant;
+         if (pending_count > 0 && pending_tick[0] < limit && pending_tick[0] > cpu)
+            limit = pending_tick[0];
+      }
+
+      v30mz_execute((int)(limit - link_sched));
+      link_sched = limit;
+   }
+
+   ApplyDue(CpuTick());
+}
+
 void Comm_Reset(void)
 {
    SendBuf = 0x00;
@@ -264,39 +373,26 @@ void Comm_Reset(void)
    Control = 0x00;
    SendLevel();
 
-   /* link_now is NOT reset: the bus reads a clock going backwards as a peer
-    * that ran away, and a reset machine is still on the same cable. */
+   /* The link clock is NOT reset: a reset machine is still on the same cable,
+    * and its ticks never go backwards. */
 
    WSwan_InterruptAssert(WSINT_SERIAL_RECV, RecvLatched);
 }
 
-/* Called once per scanline from wsExecuteLine(), after the line has run. */
+/* Called once per scanline from wsExecuteLine(), before the line runs. */
 void Comm_Process(void)
 {
-   link_now += LINE_CYCLES;
+   uint64 now = CpuTick();
 
    if (link_handle)
-   {
-      if (link_now >= link_grant)
-         Rendezvous();
-      Pump();
-
-      while (pending_count > 0 && pending[0].tick <= link_now)
-      {
-         uint8 byte = pending[0].byte;
-         pending_count--;
-         memmove(&pending[0], &pending[1], pending_count * sizeof(pending[0]));
-         if (link_paired)
-            Receive(byte);
-      }
-   }
+      ApplyDue(now);
 
    if (!(Control & 0x80))
       return;
 
    if (SendLatched && !Sending)
    {
-      if (!link_paired)
+      if (!link_paired || !link_in_run)
       {
          /* No cable; the byte leaves the shift register immediately. */
          SendLatched = false;
@@ -305,14 +401,14 @@ void Comm_Process(void)
       }
 
       Sending = true;
-      SendDone = link_now + ByteTicks();
+      SendDone = now + ByteTicks();
       if (SendDone < link_safe)
          SendDone = link_safe;
       link_if->send_msg(link_handle, SendDone, RETRO_LINK_BROADCAST, &SendBuf, 1);
       Count(&link_tx, &link_tx_next, "sent");
    }
 
-   if (Sending && link_now >= SendDone)
+   if (Sending && now >= SendDone)
    {
       Sending = false;
       SendLatched = false;
@@ -380,9 +476,15 @@ void Comm_Write(uint8 A, uint8 V)
 
 int Comm_StateAction(StateMem *sm, int load, int data_only)
 {
-   /* A byte in flight is saved as how long it has left, never as a tick: the
-    * link clock belongs to this session, and a state is loaded into another. */
-   uint32 SendLeft = (Sending && SendDone > link_now) ? (uint32)(SendDone - link_now) : 0;
+   /* LinkVer 1 holds the link clock and the bytes not yet landed. A state from
+    * before it has only SendLeft, the time a byte in flight had left, and keeps
+    * this session's clock. */
+   uint8 LinkVer = 1;
+   uint32 SendLeft = (Sending && SendDone > link_sched) ? (uint32)(SendDone - link_sched) : 0;
+   uint64 LinkNow = link_sched, LinkLocal = link_local, LinkSafe = link_safe;
+   uint64 LinkSendDone = SendDone;
+   bool LinkPaired = link_paired;
+   uint32 PendN = pending_count;
 
    SFORMAT StateRegs[] =
    {
@@ -397,15 +499,49 @@ int Comm_StateAction(StateMem *sm, int load, int data_only)
       SFVARN_BOOL(Overrun, "Overrun"),
       SFVARN_BOOL(Sending, "Sending"),
       SFVARN(SendLeft, "SendLeft"),
+
+      SFVARN(LinkVer, "LinkVer"),
+      SFVARN(LinkNow, "LinkNow"),
+      SFVARN(LinkLocal, "LinkLocal"),
+      SFVARN(LinkSafe, "LinkSafe"),
+      SFVARN(LinkSendDone, "LinkSendDone"),
+      SFVARN_BOOL(LinkPaired, "LinkPaired"),
+      SFVARN(PendN, "PendN"),
+      SFARRAY64N(pending_tick, PENDING_MAX, "PendTick"),
+      SFARRAYN(pending_byte, PENDING_MAX, "PendByte"),
       { 0, 0, 0, 0 }
    };
+
+   if (load)
+      LinkVer = 0;
+   else if (pending_count < PENDING_MAX)
+   {
+      /* Slots past the queue are saved as zeros, not as stale bytes. */
+      memset(&pending_tick[pending_count], 0, (PENDING_MAX - pending_count) * sizeof(pending_tick[0]));
+      memset(&pending_byte[pending_count], 0, PENDING_MAX - pending_count);
+   }
 
    if(!MDFNSS_StateAction(sm, load, data_only, StateRegs, "COMM", false))
       return 0;
 
    if(load)
    {
-      SendDone = link_now + SendLeft;
+      if (LinkVer >= 1)
+      {
+         link_sched = LinkNow;
+         link_local = LinkLocal;
+         link_safe = LinkSafe;
+         SendDone = LinkSendDone;
+         link_paired = LinkPaired;
+         pending_count = PendN > PENDING_MAX ? PENDING_MAX : PendN;
+      }
+      else
+      {
+         SendDone = link_sched + SendLeft;
+         pending_count = 0;
+      }
+      link_grant = RETRO_LINK_UNBOUNDED;
+      link_in_run = false;
       WSwan_InterruptAssert(WSINT_SERIAL_RECV, RecvLatched);
       SendLevel();
    }

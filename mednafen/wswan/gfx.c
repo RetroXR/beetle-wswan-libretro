@@ -246,19 +246,19 @@ bool wsExecuteLine(MDFN_Surface *surface, bool skip)
       }
    }
 
-   v30mz_execute(128);
+   Comm_Execute(128);
    WSwan_CheckSoundDMA();
 
 
 #define MAX(a,b) ((a >= b) ? a : b)
 
 
-   v30mz_execute(96);
+   Comm_Execute(96);
    wsLine = (wsLine + 1) % (MAX(144, LCDVtotal) + 1);
    if(wsLine == LineCompare)
       WSwan_Interrupt(WSINT_LINE_HIT);
 
-   v30mz_execute(32);
+   Comm_Execute(32);
    WSwan_RTCClock(256);
 
    return(ret);

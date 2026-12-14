@@ -1,0 +1,21 @@
+# Two WonderSwans on the Communication Cable, each running ws_sio_echo.ws
+# (tests/link/make_echo_rom.py): both send a counting byte at 38400 baud
+# whenever the send buffer is empty, and count the bytes received. The cable
+# is pulled and plugged back, then console 1 is reset.
+#
+#   make -C samples/link/harness proof PROOF=/abs/tests/link/ws_sio_echo.scn \
+#      BIND='wswan=/abs/mednafen_wswan_libretro.so echo=/abs/ws_sio_echo.ws'
+#
+# The core seeds its RTC from the host clock at load, so the state of two
+# fresh starts can differ; their pictures and audio may not.
+compare-fresh VA
+console 0 core=wswan rom=echo
+console 1 core=wswan rom=echo
+0 cable 0:0 1:0
+120 checkpoint early
+201 save mid
+201 checkpoint in_flight
+300 uncable 0:0
+360 cable 0:0 1:0
+420 reset 1
+540 end

@@ -428,9 +428,19 @@ static void Reset(void)
 static uint8 *chee = NULL;
 static bool op_gbsc_sram_fix = false;
 
+/* While a link port is attached: the last video frame a retro_run finished,
+ * kept apart from the surface the next frame is already being drawn into, and
+ * whether this retro_run finished one. */
+static uint32_t linked_frame[FB_WIDTH * FB_HEIGHT];
+static bool linked_frame_done;
+
 static void Emulate(EmulateSpecStruct *espec,
       int skip_frame, int update_sample_rate)
 {
+   /* Linked, a retro_run is a fixed span of emulated time, not a video frame:
+    * its frame-start advance comes before anything is emulated. */
+   Comm_FrameStart();
+
    espec->surface          = surf;
    espec->DisplayRect.w    = 224;
    espec->DisplayRect.h    = 144;
@@ -444,7 +454,24 @@ static void Emulate(EmulateSpecStruct *espec,
 
    MDFNMP_ApplyPeriodicCheats();
 
-   while (!wsExecuteLine(espec->surface, espec->skip));
+   if (Comm_Linked())
+   {
+      unsigned line;
+
+      linked_frame_done = false;
+      for (line = 0; line < COMM_SPAN_LINES; line++)
+      {
+         if (wsExecuteLine(espec->surface, espec->skip))
+         {
+            linked_frame_done = true;
+            if (!espec->skip)
+               memcpy(linked_frame, surf->pixels, sizeof(linked_frame));
+         }
+      }
+      Comm_FrameEnd();
+   }
+   else
+      while (!wsExecuteLine(espec->surface, espec->skip));
 
    espec->SoundBufSize = WSwan_SoundFlush(&audio_samples_buf,
          &audio_samples_buf_size);
@@ -1161,6 +1188,7 @@ void retro_init(void)
       static struct retro_link_interface link;
       memset(&link, 0, sizeof(link));
       link.interface_version = RETRO_LINK_INTERFACE_VERSION;
+      link.ports             = Comm_LinkPorts();
       if (environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link))
          Comm_SetLinkInterface(&link);
       else
@@ -1418,6 +1446,7 @@ void retro_run(void)
    bool updated   = false;
    int skip_frame = 0;
    int update_sample_rate;
+   uint16_t *frame_pixels;
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
       check_variables(false);
@@ -1436,6 +1465,8 @@ void retro_run(void)
    input_poll_cb();
 
    update_input();
+
+   frame_pixels = surf->pixels;
 
    /* Check whether current frame should
     * be skipped */
@@ -1473,7 +1504,8 @@ void retro_run(void)
       update_audio_latency = false;
    }
 
-   if (retro_60hz_enabled)
+   /* Linked, every retro_run is the same span, so the 60Hz cadence is off. */
+   if (retro_60hz_enabled && !Comm_Linked())
    {
       /* If we are running in 60Hz mode, then:
        * - Audio data must be buffered
@@ -1511,10 +1543,18 @@ void retro_run(void)
    width  = spec.DisplayRect.w;
    height = spec.DisplayRect.h;
 
+   /* Linked: show the frame the span finished, or dupe when it finished none. */
+   if (Comm_Linked())
+   {
+      if (!linked_frame_done)
+         skip_frame = 1;
+      frame_pixels = (uint16_t*)linked_frame;
+   }
+
    if (hw_rotate_enabled || !rotate_tall)
    {
       if (!skip_frame)
-         video_cb(surf->pixels, width, height, FB_WIDTH * RETRO_PIX_BYTES);
+         video_cb(frame_pixels, width, height, FB_WIDTH * RETRO_PIX_BYTES);
       else
          video_cb(NULL, width, height, FB_WIDTH * RETRO_PIX_BYTES);
    }
@@ -1525,10 +1565,10 @@ void retro_run(void)
          /* Perform software-based display rotation */
          if (RETRO_PIX_BYTES == 4)
             ROTATE_PIXEL_BUF(
-                  uint32_t, surf->pixels, width, height, rotate_buf)
+                  uint32_t, frame_pixels, width, height, rotate_buf)
          else
             ROTATE_PIXEL_BUF(
-                  uint16_t, surf->pixels, width, height, rotate_buf)
+                  uint16_t, frame_pixels, width, height, rotate_buf)
 
          video_cb(rotate_buf, height, width, FB_HEIGHT * RETRO_PIX_BYTES);
       }
@@ -1536,7 +1576,7 @@ void retro_run(void)
          video_cb(NULL, height, width, FB_HEIGHT * RETRO_PIX_BYTES);
    }
 
-   if (retro_60hz_enabled)
+   if (retro_60hz_enabled && !Comm_Linked())
    {
       /* If we are running in 60Hz mode, then
        * read out the expected number of samples
